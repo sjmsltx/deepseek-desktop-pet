@@ -5,6 +5,7 @@ import json
 import os
 import random
 import sys
+import tempfile      # 2026-11-15：写盘隔离（这一条是本文件自己踩出来的 bug，见下方 ISOLATION）
 
 RESULTS = []
 
@@ -26,6 +27,27 @@ app = QApplication([])
 
 BASE = os.path.dirname(os.path.abspath(__file__))   # v6.74 发布前隐私清理：不再写本机绝对路径
 
+# ---------------------------------------------------------------- ISOLATION
+# 2026-11-15：本脚本此前会污染**用户真实数据**。
+#
+#   症状：跑完测试后，聊天面板里多出 7 组「（刚才分析到一半走神了…）」「正文」，
+#         中间没有任何用户输入。实测在 chat_memory_flash.json 的 display 里
+#         命中 14 条（2026-11-06 那天的 16:05~22:34，同一天跑了 7 次）。
+#
+#   原因：`w = desktop_pet.PetWidget()` 用的是真实 BASE_DIR，
+#         而 B4/B6 两项直接调 `W._display_ai_reply('正文')`，
+#         该函数 → `_chat_type_start` → `display_msgs.append` →
+#         `_save_chat_memory()` → 写真实 `chat_memory_<角色>.json`。
+#
+#   本文件第 391 行本来就有 `W._save_memory = lambda: None`（说明作者知道要隔离），
+#   但只隔离了记忆库，漏了对话历史这一路。
+#
+#   修法：构造后立刻把落盘目标指向临时目录。**只改路径、不改方法**，
+#         这样序列化仍被覆盖（能抓到写入格式 bug），只是写进临时文件。
+#
+#   ⛔ 新增任何会落盘的行为，都要在这里一并隔离 —— 否则又会写进用户真实数据。
+_TMPDIR = tempfile.mkdtemp(prefix='pet-regression-')
+
 print('===== A. 模块与构造 =====')
 
 
@@ -35,6 +57,13 @@ def t_a1():
     assert w is not None
     globals()['W'] = w
     w.ai_enabled = False
+    # ISOLATION（见文件头）：构造完立刻把写盘目标指向临时目录
+    w._chat_memory_path = lambda: os.path.join(_TMPDIR, 'chat_memory_test.json')
+    # 其余落盘点：测的是 UI/逻辑，不需要真写用户文件
+    for _nm in ('_save_cfg_value', '_save_position', '_save_side_panel',
+                '_save_todos', '_save_reminders', '_save_screenshot'):
+        if hasattr(w, _nm):
+            setattr(w, _nm, lambda *a, **k: None)
 
 
 test('A1 PetWidget 构造 + 模块链 import', t_a1)
@@ -894,6 +923,14 @@ total = len(RESULTS)
 passed = sum(1 for _, s, _ in RESULTS if s == 'PASS')
 failed = [(n, e) for n, s, e in RESULTS if s == 'FAIL']
 print(f'总计 {total} 项：PASS {passed} / FAIL {len(failed)}')
+
+# ISOLATION：测试结束清理临时目录（不碰用户真实数据）
+try:
+    import shutil as _sh
+    _sh.rmtree(_TMPDIR, ignore_errors=True)
+except Exception:
+    pass
+
 for n, e in failed:
     print(f'  ❌ {n}: {e}')
 app.quit()
