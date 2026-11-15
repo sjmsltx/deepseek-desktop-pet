@@ -2071,13 +2071,29 @@ class PetWidget(QWidget):
             _silent_log('_replace_bubble_text', _exc)
 
     def _on_user_facing_failure(self, where, exc):
-        """hook 入口（`_silent_log(user_facing=True)` → 这里）：归因 → 单点出卡 ✓"""
+        """hook 入口（`_silent_log(user_facing=True)` → 这里）：归因 → 审计 → 单点出卡 ✓
+
+        ⚠ 2026-11-16 治碎片化（此前这条路**只出卡不进审计**）：
+          后果是用户看到一张卡，去「🧯 最近错误」里却找不到它 ——
+          因为「最近错误」读的是审计 jsonl，而本函数当时一条都没写。
+          ⇒ 现在**先落审计、再出卡**。
+
+          顺序不能反：出卡可能被两道去重门丢掉（deduped），
+          但「这件事发生过」是事实记录，不该被去重影响。
+        """
         try:
             import pet_diagnosis as _diag
             if self._classify_fail_tag(where) == '工具失败':
                 d = _diag.tool_diag(str(where), exc)
             else:
                 d = _diag.local_diag(exc, context=str(where))
+            # ① 先落审计（actor 用 ui.failure 与 ai.calls 区分，便于筛选）
+            try:
+                _audit_failure(exc, actor='ui.failure', action='用户可见失败',
+                               context=str(where), count=True)
+            except Exception as _ae:
+                _silent_log('_on_user_facing_failure:audit', _ae)
+            # ② 再出卡（可能被去重，不影响 ① 已记的事实）
             return self._notify_failure_card(d, source=str(where))
         except Exception as _exc:
             _silent_log('_on_user_facing_failure', _exc)
@@ -7631,7 +7647,25 @@ class PetWidget(QWidget):
         except Exception:
             pass
 
-    def _notify(self, text, ms=None):
+    #: `_notify` 自动判「这是失败还是普通提示」用的词（2026-11-16 治碎片化②）
+    #:
+    #: 为什么要判：147 处 `_notify` 里混着 44 处真失败（导出失败/保存失败/Live2D 初始化失败…）
+    #: 与 103 处普通提示/空态。日志前缀统一是「提示：」，用户和排查的人都分不出来。
+    #: 逐个改 44 个调用点风险大（147 处调用、130 处测试涉及），所以按文本自动推断。
+    #:
+    #: ⚠ 空态词（没有 / 未选择 / 还没有）**不算失败** —— 「没有可导出的聊天记录」
+    #:   是用户点了导出但确实没记录，属正常空态，不是错误。
+    NOTIFY_FAIL_WORDS = ('失败', '异常', '错误', '未能', '无法', '缺失',
+                         '没能', '出错', '不通过', '超时', '故障', '不可用',
+                         '未配置',   # 配置缺失（与「未选择」不同：后者是空态）
+                         '依赖缺失', '读不到')
+
+    def _notify_level(self, text):
+        """判定一条提示是失败（error）还是普通提示（info）。"""
+        t = str(text or '')
+        return 'error' if any(w in t for w in self.NOTIFY_FAIL_WORDS) else 'info'
+
+    def _notify(self, text, ms=None, level=None):
         """系统状态提示：**人物气泡优先**，长文本/多行退回底部状态条
 
         v3.3（Owner 2026-10-24）：「这些都统一走人物弹出气泡那里吧」
@@ -7643,15 +7677,24 @@ class PetWidget(QWidget):
 
         ⚠ 日志前缀由「状态条：」改为「提示：」—— 因为现在多数走气泡，叫状态条是错的。
           按「提示：」grep 可见全部；历史日志里旧前缀仍是「状态条：」。
+
+        ``level``（2026-11-16 治碎片化②）：``'info'`` / ``'error'``。
+        不传则按 ``NOTIFY_FAIL_WORDS`` 自动推断。
+        失败类日志写 **warning 级 + 前缀「失败提示：」**，
+        这样 `grep 失败提示` 能一眼捞出所有失败，不必在 147 处提示里翻。
         """
         text = self._strip_emotion_tags(str(text))[0].strip()
         if not text:
             return
         if threading.current_thread() is not threading.main_thread():
-            self._run_on_ui(lambda t=text, m=ms: self._notify(t, m))
+            self._run_on_ui(lambda t=text, m=ms, lv=level: self._notify(t, m, lv))
             return
+        lv = level if level in ('info', 'error') else self._notify_level(text)
         try:
-            log.info('提示：%s', text)
+            if lv == 'error':
+                log.warning('失败提示：%s', text)
+            else:
+                log.info('提示：%s', text)
         except Exception:
             pass
 

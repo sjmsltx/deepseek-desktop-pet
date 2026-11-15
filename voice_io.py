@@ -804,6 +804,12 @@ class VoiceIO:
             return ['local', 'edge', 'offline']
         if spec_engine == 'offline':
             return ['offline']
+        # 2026-11-16 补：`voice='deepseek:stella'` 此前落到下面的 return，
+        #   即 **静默用了 edge 的声线** —— 设置里明明能选到 DeepSeek 音色
+        #   （VOICE_CHOICES 里有两条 2026-11-13 加的），选了却不生效。
+        #   用户明确选了就优先它；失败仍逐级降级，不会没声音。
+        if spec_engine == 'deepseek':
+            return ['deepseek', 'edge', 'offline']
         return ['edge', 'offline']
 
     # ---------- 播放：WAV 用 winsound，MP3 用 MCI ----------
