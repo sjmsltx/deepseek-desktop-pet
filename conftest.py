@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """pytest 收集配置。
 
 regression_test.py 是**手动回归器脚本**（其 `def test(name, fn)` 需要外部传入 name），

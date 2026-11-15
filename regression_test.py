@@ -54,16 +54,20 @@ print('===== A. 模块与构造 =====')
 def t_a1():
     import desktop_pet
     w = desktop_pet.PetWidget()
-    assert w is not None
-    globals()['W'] = w
-    w.ai_enabled = False
-    # ISOLATION（见文件头）：构造完立刻把写盘目标指向临时目录
+    # ⛔ ISOLATION 必须紧跟在构造之后、**任何断言之前**（2026-11-15 实测踩到）：
+    #   原先它写在 `assert w is not None` 后面，结果做变异测试时那条 assert 一红，
+    #   隔离就没执行 ⇒ 后面的 B4/B6 调 `_display_ai_reply` 写了**真实** chat_memory
+    #   （实测多出 2 组「（刚才分析到一半走神了…）」+「正文」）。
+    #   ⇒ 结构性前提不能排在可能失败的断言之后。
     w._chat_memory_path = lambda: os.path.join(_TMPDIR, 'chat_memory_test.json')
     # 其余落盘点：测的是 UI/逻辑，不需要真写用户文件
     for _nm in ('_save_cfg_value', '_save_position', '_save_side_panel',
                 '_save_todos', '_save_reminders', '_save_screenshot'):
         if hasattr(w, _nm):
             setattr(w, _nm, lambda *a, **k: None)
+    assert w is not None
+    globals()['W'] = w
+    w.ai_enabled = False
 
 
 test('A1 PetWidget 构造 + 模块链 import', t_a1)
@@ -239,22 +243,82 @@ test('D1 search_code 定位', t_d1)
 
 
 def t_d2():
-    r = W._edit_own_code('x', 'y', file='config.json')
-    assert '不允许' in r
-    r2 = W._edit_own_code('x', 'y', file='../evil.py')
-    assert '不允许' in r2
+    """edit 白名单拦截 —— 分两段测（闸门 + 白名单）。
+
+    ⚠ 2026-11-15 更正：原版只调两次、断言「'不允许' in r」就说白名单生效。
+    但自改码闸门 P0-1 **默认关**，两次都在**闸门前**被拒，返回的是
+    SELF-403-01 的文案 —— 那段文案里恰好也有「不允许」字样。
+    ⇒ 那时就算把白名单整段删掉，这条也照样绿。**假保险。**
+
+    现在分两段：
+      ① 闸门关 ⇒ 必须报 SELF-403-01（闸门本身失效也要有人知道）
+      ② 闸门开 ⇒ 才走到白名单，config.json / ../evil.py 必须被「不允许修改的文件」拒绝
+    """
+    import pet_selfcode as psc
+    env = psc.SELF_EDIT_ENV
+    old = os.environ.get(env)
+    WL = '不允许修改的文件'          # 白名单层的专属文案（只在第 231 行出现）
+    try:
+        # ① 闸门关
+        os.environ[env] = '0'
+        r0 = W._edit_own_code('x', 'y', file='config.json')
+        assert 'SELF-403-01' in r0, '闸门关着却没报 403-01：%r' % r0[:140]
+        assert WL not in r0, '闸门关时不该走到白名单层（说明闸门顺序变了）：%r' % r0[:140]
+
+        # ② 闸门开
+        os.environ[env] = '1'
+        r1 = W._edit_own_code('x', 'y', file='config.json')
+        assert WL in r1, '闸门开着，config.json 应被白名单拒绝，实际：%r' % r1[:140]
+        r2 = W._edit_own_code('x', 'y', file='../evil.py')
+        assert WL in r2, '../evil.py 应被白名单拒绝，实际：%r' % r2[:140]
+        r3 = W._edit_own_code('x', 'y', file='pet_selfcode.py')
+        assert 'SELF-403-02' in r3, '禁改清单应拦住 pet_selfcode.py：%r' % r3[:140]
+    finally:
+        if old is None:
+            os.environ.pop(env, None)
+        else:
+            os.environ[env] = old
 
 
 test('D2 edit 白名单拦截', t_d2)
 
 
 def t_d3():
-    # 语法错误拦截（memory_engine 不动——用 tmp 验证? edit 是真实的，用错误语法应被拦且文件不变）
-    before = io.open(os.path.join(BASE, 'memory_engine.py'), encoding='utf-8').read()
-    r = W._edit_own_code('# -*- coding: utf-8 -*-', 'def broken(:', file='memory_engine.py')
-    after = io.open(os.path.join(BASE, 'memory_engine.py'), encoding='utf-8').read()
-    assert '语法验证失败' in r
-    assert before == after
+    """edit 语法拦截 + 文件不变。
+
+    ⚠ 2026-11-15 更正：原版拿 memory_engine.py 当靶子，且闸门默认关 ——
+    两次都在闸门前被拒，「文件不变」这条**必然成立**（压根没尝试写）⇒ 假保险。
+
+    现在：开闸门 + 用仓库内临时 .py 当靶子（不拿真实模块冒险），
+    备份目录指到临时目录，跑完清理靶子与备份。
+    """
+    import pet_selfcode as psc
+    env = psc.SELF_EDIT_ENV
+    bk_env = 'AC_PET_BACKUP_DIR'
+    old_env = os.environ.get(env)
+    old_bk = os.environ.get(bk_env)
+    target = 'syntax_probe_tmp.py'        # 不能以 _ 开头（第 230 行会当白名单拒绝）
+    p = os.path.join(BASE, target)
+    with io.open(p, 'w', encoding='utf-8') as _f:      # ⛔ 不许写一行式 open
+        _f.write('# -*- coding: utf-8 -*-\nX = 1\n')
+    try:
+        os.environ[env] = '1'
+        os.environ[bk_env] = _TMPDIR      # 备份也落临时目录，不污染用户 APPDATA
+        with io.open(p, encoding='utf-8') as _f:
+            before = _f.read()
+        r = W._edit_own_code('X = 1', 'def broken(:', file=target)
+        with io.open(p, encoding='utf-8') as _f:
+            after = _f.read()
+        assert '语法验证失败' in r, '没报语法验证失败，实际：%r' % r[:160]
+        assert before == after, '语法错误仍然写进了磁盘！before=%r after=%r' % (before, after)
+    finally:
+        for k, v in ((env, old_env), (bk_env, old_bk)):
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        if os.path.isfile(p):
+            os.remove(p)
 
 
 test('D3 edit 语法拦截 + 文件不变', t_d3)
@@ -364,16 +428,38 @@ test('H2 新增档案即多一个角色（无需改代码）', t_h2)
 
 
 def t_h3():
+    """模型 ID / 接口地址取自档案（含「档案没配」的回退路径）。
+
+    ⚠ 2026-11-15 更正：原版遍历所有档案、断言 `_current_model() == prof.model_id`。
+    但 `models.json` **不在 git 里**（用户本机数据），本机有个遗留档案 `kimi`
+    的 model_id 是空串 ⇒ 这条必红，而它红的原因不是产品坏了，
+    是「这条测试把本地脏数据当基准」。
+
+    ⇒ 现在按产品**文档化的行为**测：
+        · 档案配了 model_id ⇒ 必须取档案值
+        · 档案没配（占位角色）⇒ `_current_model` 注释写明「档案不可用时才回退旧字段」，
+          回退值**不得为空**，且必须落在已知模型 ID 里
+    """
     import desktop_pet
     reg = desktop_pet.MODEL_REGISTRY
     saved = W.snapshot()['char']
+    checked = []
+    fallback = []
     try:
         for k in reg.keys():
+            prof = reg.get(k)
             W.set_state(char=k)
-            assert W._current_model() == reg.get(k).model_id, f'{k} 的模型 ID 应取自档案'
-            assert W._current_endpoint() == reg.get(k).endpoint, f'{k} 的接口地址应取自档案'
+            if str(getattr(prof, 'model_id', '') or '').strip():
+                assert W._current_model() == prof.model_id, f'{k} 的模型 ID 应取自档案'
+                checked.append(k)
+            else:
+                # 占位角色：回退到旧字段，但绝不能返回空串
+                assert W._current_model(), f'{k} 未配 model_id 且回退值为空'
+                fallback.append(k)
+            assert W._current_endpoint() == prof.endpoint, f'{k} 的接口地址应取自档案'
     finally:
         W.set_state(char=saved)
+    assert checked, '没有任何档案配了 model_id，这条测试失去意义'
     assert W._current_model(), '模型 ID 不得为空'
     assert W._current_endpoint().startswith('https://')
 
@@ -524,7 +610,13 @@ def t_h11():
         if sub is not None:
             subs[a.text()] = [x.text() for x in sub.actions()]
     first = [t for t in top if not t.startswith(('🏠', '✕'))]
-    assert len(first) == 6, '一级应为 6 项：%s' % first
+    # 2026-11-15 跟产品：6 → 8 项。3.0 新增两项入口：
+    #   🐳 打开 DSH 面板（3.0） / 🍵 打开协作台（本机 8792）
+    # （原注释「一级 6 项」是 2026-09 的口径；本次按实际改断言，不改产品）
+    assert len(first) == 8, '一级应为 8 项：%s' % first
+
+    assert '🐳 打开 DSH 面板（3.0）' in first, '缺 DSH 面板入口：%s' % first
+    assert any('协作台' in t for t in first), '缺协作台入口：%s' % first
     assert '⚙️ 设置…' in first, first
     assert acts.get('settings') is not None, '设置项未登记'
     for want in ('💬', '🎭 形象', '📊 状态'):
@@ -910,7 +1002,10 @@ def t_h21():
     assert int(W.snapshot()['max_tokens']) == old, '未还原'
     # 按钮齐备（原设置子菜单的能力都搬进来了）
     btns = [b.text() for b in dlg.findChildren(QPushButton)]
-    for need in ('关闭', '🎯 模型管理…', '🔑 修改 API Key…', '🌐 修改联网搜索 Key…',
+    # 2026-11-15 跟产品：「🌐 修改联网搜索 Key…」已改名为
+    #   「🌐 联网搜索（已用 DeepSeek Key）」（2026-11-14 接入全家桶后，
+    #   搜索改用 DeepSeek Key，名字如实反映；当时漏了这个脚本）
+    for need in ('关闭', '🎯 模型管理…', '🔑 修改 API Key…', '🌐 联网搜索（已用 DeepSeek Key）',
                  '🧠 管理窗口…', '⏰ 提醒管理', '📋 待办管理', '📤 导出聊天记录',
                  '📦 存档并清空对话', '打开 Live2D 调试窗口', '自定义性格…'):
         assert need in btns, '缺按钮 %s：%s' % (need, btns)
@@ -925,11 +1020,10 @@ failed = [(n, e) for n, s, e in RESULTS if s == 'FAIL']
 print(f'总计 {total} 项：PASS {passed} / FAIL {len(failed)}')
 
 # ISOLATION：测试结束清理临时目录（不碰用户真实数据）
-try:
-    import shutil as _sh
-    _sh.rmtree(_TMPDIR, ignore_errors=True)
-except Exception:
-    pass
+# ⛔ 不要包 try/except: pass —— `ignore_errors=True` 已吞掉所有异常，
+#    外面再包一层只会造出一个"静默失败点"（test_silent_guard 会红）。
+import shutil as _sh
+_sh.rmtree(_TMPDIR, ignore_errors=True)
 
 for n, e in failed:
     print(f'  ❌ {n}: {e}')

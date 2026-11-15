@@ -26,7 +26,10 @@ GATED_BY_FLAG = {'tests/golden_ui.py'}
 
 # 显式登记：不入收集 **且** 不由 verify 跑（附理由 ✓ 防以后被当成遗漏 ✗）
 NOT_RUN_BY_VERIFY = {
-    'regression_test.py': '手动回归器脚本（def test(name, fn) 需人工传参 ✓ 不属自动检查）',
+    'regression_test.py': ('脚本式手动回归器（def test(name, fn) 需人工传参 ⇒ 不进 collect_ignore 外的收集）。'
+                           '⚠ 2026-11-16 更正：它**已被自动检查** —— 由 '
+                           'tests/test_regression_suite.py 以子进程方式跑并断言 0 FAIL。'
+                           '原理由写「不属自动检查」，在 11-06 那批 6 项红长期无人发现后已不成立。'),
 }
 
 
