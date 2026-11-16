@@ -645,11 +645,11 @@ def build_relationship_matrix(affection, personality) -> str:
         return '\n'.join(bits)
     except Exception as _exc:
         # 落痕：矩阵拼不出来时退回「只给阶段文本」，不让人设整体消失
-        _log.debug('build_relationship_matrix 失败（%s），退回阶段文本', _exc)
+        _log_aff.debug('build_relationship_matrix 失败（%s），退回阶段文本', _exc)
         try:
             return stage_from_affection(int(affection))[2]
         except Exception as _exc2:
             # 落痕：连阶段文本都取不到时返回空串（由调用方决定怎么降级）。
             # 静默护栏要求「吞之前说一声」—— 这条是 2026-10-31 被它抓出来的。
-            _log.debug('build_relationship_matrix 退回阶段文本也失败（%s）', _exc2)
+            _log_aff.debug('build_relationship_matrix 退回阶段文本也失败（%s）', _exc2)
             return ''
