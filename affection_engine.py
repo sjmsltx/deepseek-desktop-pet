@@ -27,6 +27,57 @@ SATIETY_DECAY_PER_MIN = 100 / (12 * 60)   # 12 小时从 100 衰减到 0
 SATIETY_FEED_RESTORE = 40                 # 每次喂食恢复量
 SATIETY_LOW = 30                          # 低于此值视为饥饿（只提示不惩罚）
 
+# ---------- 性情（2026-11-27，两条轴；P0 数据层）----------
+# 为什么是这两条、为什么不是 Big Five：
+#   ① 数据源不重叠（主动性看对话节奏 / 条理性看待办完成）⇒ 天然正交
+#   ② 都能用一句话说给用户听；五维的「神经质 0.62」用户感知不到
+#   ③ 都能由本地日志算出，不过模型 ⇒ 可单测
+TRAIT_MIN, TRAIT_MAX, TRAIT_INIT = 0, 100, 50
+
+#: (轴 id, 中文名, 高端的说法, 低端的说法)
+TRAITS = (
+    ('initiative', '主动性', '爱张罗', '偏内敛'),
+    ('orderliness', '条理性', '偏严谨', '偏跳脱'),
+)
+TRAIT_AXES = tuple(t[0] for t in TRAITS)
+
+#: 单周单轴最多变动多少（防一跳变成另一个人）
+TRAIT_WEEKLY_CAP = 5
+#: 变动绝对值 ≤ 此值视为没变（死区，防抖）
+TRAIT_DEADZONE = 3
+#: 本周证据少于这么多条就不结算（样本不够宁可不动）
+TRAIT_MIN_EVIDENCE = 4
+#: 分档阈值：≥ 高分档 / ≤ 低分档，其余算中间
+TRAIT_HIGH, TRAIT_LOW = 62, 38
+
+# ---------- 心境（2026-11-27，P0 数据层）----------
+# 设计要点：这不是第六根进度条，是「我们替她记的」短期状态，四小时半衰就回落。
+# QQ 宠物的教训是状态一直掉 → 变成日常任务；所以这里只影响语气，不要求用户照料。
+MOOD_MIN, MOOD_MAX = -2.0, 2.0
+MOOD_HALF_LIFE_HOURS = 4.0
+MOOD_KEEP = 40                      # 只留最近 40 条原始事件，防无限长
+
+#: 事件 → 心境增量（正数让她心情好，负数反之）
+MOOD_EVENTS = {
+    'task_done': 0.5,        # 完成一件事
+    'praise': 0.8,           # 被夸
+    'tool_fail': -0.5,       # 工具连续失败
+    'long_silence': -0.3,    # 很久没说话
+    'late_night': -0.3,      # 深夜还在忙（是心疼不是生气）
+    'game_win': 0.3,
+}
+#: 事件 → 说给人听的原因（只用于展示，不进 prompt 的信息量）
+MOOD_REASONS = {
+    'task_done': '刚帮上忙',
+    'praise': '刚被夸了',
+    'tool_fail': '刚才几件事没办成',
+    'long_silence': '有一阵子没说话了',
+    'late_night': '有点担心你熬夜',
+    'game_win': '刚赢了一局',
+}
+#: 五档说法（按四舍五入取整）
+MOOD_LABELS = {2: '很好', 1: '不错', 0: '平常', -1: '有点沉', -2: '低落'}
+
 # ---------- XP 曲线（whale-girl 公式：到达 L 级所需累计 XP） ----------
 def xp_for_level(level: int) -> int:
     return 50 * level * (level - 1) // 2
@@ -151,6 +202,16 @@ EVENTS = {
     'care_respond':  (4, 8, 0,    None, None),             # 主动关心被回应
 }
 
+# noqa: 周标记函数，见 _state 里 trait_week
+def _week_key(ts=None):
+    """返回 ISO 周标记（如 '2026-W47'），用于「一周只结算一次」的幂等判据。
+
+    ⚠ 用 %W（周一为一周起始）而不是 %U：性情结算按周，跨周点必须是周一零点，
+      用 %U 会让周日那天的数据落到下一周，一周变八天。
+    """
+    return time.strftime('%Y-W%W', time.localtime(time.time() if ts is None else ts))
+
+
 def _today() -> str:
     return time.strftime('%Y-%m-%d')
 
@@ -216,12 +277,33 @@ class AffectionEngine:
                 'satiety': SATIETY_INIT,      # 饱食度（v6.30 Phase2）
                 'last_sat_time': time.time(),
                 'updated': time.time(),
+                # 2026-11-27 P0：性情两条轴 + 本周证据 + 结算周标记
+                'traits': {a: TRAIT_INIT for a in TRAIT_AXES},
+                'trait_evidence': {},
+                'trait_week': '',
+                # 2026-11-27 P0：心境事件（[ts, delta, kind]），读取时按半衰算
+                'mood_events': [],
             }
             self._data[role] = st
         # 每日计数器跨天重置
         if st.setdefault('daily', {}).get('date') != _today():
             st['daily'] = {'date': _today()}
         st.setdefault('stats', {'tasks': 0, 'games': 0, 'companion_min': 0})
+        # 2026-11-27：老存档没有这四类字段，一律补默认（⛔ 不许 KeyError）
+        tr = st.setdefault('traits', {})
+        if not isinstance(tr, dict):
+            tr = st['traits'] = {}
+        for _a in TRAIT_AXES:
+            try:
+                tr[_a] = int(tr.get(_a, TRAIT_INIT))
+            except (TypeError, ValueError):
+                tr[_a] = TRAIT_INIT
+            tr[_a] = max(TRAIT_MIN, min(TRAIT_MAX, tr[_a]))
+        st.setdefault('trait_evidence', {})
+        st.setdefault('trait_week', '')
+        ev = st.get('mood_events')
+        if not isinstance(ev, list):
+            st['mood_events'] = []
         return st
 
     # ---------- 查询 ----------
@@ -239,6 +321,14 @@ class AffectionEngine:
                 'stage_role': stage_from_affection(st['affection'])[1],
                 'next_level_xp': xp_for_level(st['level'] + 1) - st['xp'],
                 'mode': self.mode,      # 让 UI 能显示主人现在在哪一档
+                # 2026-11-27 P0：性情与心境（UI 展示用；未进 prompt）
+                # ⚠ 这里**不能**调 self.mood() —— 它内部会再拿一次 self._lock，
+                #   而 threading.Lock 不可重入 ⇒ 自己等自己（2026-11-27 实测卡死 400s）。
+                #   一律用 _mood_locked / _mood_label_locked 这两个不拿锁的版本。
+                'traits': {a: int((st.get('traits') or {}).get(a, TRAIT_INIT))
+                           for a in TRAIT_AXES},
+                'mood': self._mood_locked(st),
+                'mood_label': self._mood_label_locked(st),
             }
 
     def stage_prompt(self, role: str) -> str:
@@ -485,6 +575,233 @@ class AffectionEngine:
             self._save()
         r['satiety'] = self.satiety(role)
         return r
+
+    # ---------- 性情（2026-11-27，P0 数据层）----------
+    def traits(self, role: str) -> dict:
+        """当前性情两条轴（先做周结算，再返回）。返回 {axis: 0~100 int}"""
+        with self._lock:
+            st = self._state(role)
+            self._settle_traits_locked(st)
+            return {a: int((st.get('traits') or {}).get(a, TRAIT_INIT)) for a in TRAIT_AXES}
+
+    def trait_evidence(self, role: str) -> dict:
+        """本周尚未结算的证据计数（供 UI 显示「这周攒了几条」）"""
+        with self._lock:
+            st = self._state(role)
+            ev = st.get('trait_evidence') or {}
+            return {a: dict(ev.get(a) or {'pos': 0, 'neg': 0}) for a in TRAIT_AXES}
+
+    def note_trait_evidence(self, role: str, axis: str, positive: bool = True) -> bool:
+        """记一条性情证据（只记数，不直接改分值 —— 分值是周结算时才动）。
+
+        返回是否被接受（未知轴一律拒绝并留痕，不静默吞掉拼错的轴名）。
+        """
+        a = str(axis or '').strip().lower()
+        if a not in TRAIT_AXES:
+            _log_aff.warning('未知的性情轴 %r（合法值 %s），本条证据丢弃', axis, TRAIT_AXES)
+            return False
+        with self._lock:
+            st = self._state(role)
+            # 跨周了先把上一周的证据结算掉（结算会把 trait_week 推到本周）
+            try:
+                self._settle_traits_locked(st)
+            except Exception as exc:      # 结算失败不许吞掉这条新证据
+                _log_aff.warning('性情周结算失败（继续记新证据）：%s', exc)
+            ev = st.setdefault('trait_evidence', {})
+            cell = ev.setdefault(a, {'pos': 0, 'neg': 0})
+            k = 'pos' if positive else 'neg'
+            try:
+                cell[k] = int(cell.get(k, 0)) + 1
+            except (TypeError, ValueError):
+                cell[k] = 1
+            self._save()
+        return True
+
+    def settle_traits(self, role: str, now=None) -> dict:
+        """强制做一次周结算（幂等：同一周只结算一次）。返回变化明细。"""
+        with self._lock:
+            st = self._state(role)
+            return self._settle_traits_locked(st, now)
+
+    def _settle_traits_locked(self, st: dict, now=None) -> dict:
+        """周结算本体。调用方需持锁。
+
+        规则（全部有测试）：
+          · 本周证据 < TRAIT_MIN_EVIDENCE 条 → 不动（样本不够宁可不动）
+          · 方向 = (正面 - 负面) / 总数，幅度 = |方向| × TRAIT_WEEKLY_CAP 取整
+          · |幅度| ≤ TRAIT_DEADZONE → 不动（死区防抖）
+          · 结果夹在 [TRAIT_MIN, TRAIT_MAX]
+          · 结算后清空本周证据并写下周标记
+        """
+        key = _week_key(now)
+        # ⚠ trait_week 的语义是「这批证据属于哪一周」，不是「本周已结算」。
+        #   旧写法在这里直接 return ⇒ 新存档的第一次读取（证据 0 条）就把标记烧掉，
+        #   于是这一周攒的证据全作废、下一周再烧一次 ⇒ traits 永远停在 50（2026-11-27 实测）。
+        if (st.get('trait_week') or '') == key:
+            return {'changed': {}, 'week': key, 'blocked': True, 'reason': '这一周的证据还没结束'}
+        ev = st.get('trait_evidence') or {}
+        if not any((v or {}).get('pos') or (v or {}).get('neg') for v in ev.values()):
+            # 没有任何待结算证据：只把标记推到本周（开始记本周），不写盘、不算变化
+            if st.get('trait_week') != key:
+                st['trait_week'] = key
+                self._save()
+            return {'changed': {}, 'week': key, 'blocked': True, 'reason': '本周还没有证据'}
+        tr = st.get('traits') or {}
+        changed = {}
+        skipped = {}
+        for axis, _label, _hi, _lo in TRAITS:
+            cur = int(tr.get(axis, TRAIT_INIT))
+            cell = ev.get(axis) or {}
+            try:
+                p = int(cell.get('pos', 0))
+                n = int(cell.get('neg', 0))
+            except (TypeError, ValueError):
+                p = n = 0
+            total = p + n
+            delta = 0
+            if total < TRAIT_MIN_EVIDENCE:
+                skipped[axis] = '证据 %d 条 < %d' % (total, TRAIT_MIN_EVIDENCE)
+            else:
+                ratio = (p - n) / float(total)
+                delta = int(round(ratio * TRAIT_WEEKLY_CAP))
+                if abs(delta) <= TRAIT_DEADZONE:
+                    skipped[axis] = '变动 %+d 落在死区 ±%d' % (delta, TRAIT_DEADZONE)
+                    delta = 0
+            new = max(TRAIT_MIN, min(TRAIT_MAX, cur + delta))
+            if new != cur:
+                tr[axis] = new
+                changed[axis] = {'from': cur, 'to': new, 'pos': p, 'neg': n, 'delta': new - cur}
+        st['traits'] = tr
+        st['trait_evidence'] = {}
+        st['trait_week'] = key
+        self._save()
+        return {'changed': changed, 'skipped': skipped, 'week': key, 'blocked': False}
+
+    def traits_prompt(self, role: str, budget: int = 120) -> str:
+        """性情 → prompt 文本（≤ budget 字，硬截断并留痕）。
+
+        ⚠ 2026-11-27：本方法**尚未接进 prompt**（P1 待实验）。
+          先有数据与文本，等实验 A 通过再接线 —— 否则无法证明它有效。
+        """
+        tr = self.traits(role)
+        bits = []
+        for axis, label, hi_word, lo_word in TRAITS:
+            v = tr.get(axis, TRAIT_INIT)
+            if v >= TRAIT_HIGH:
+                bits.append('%s%s（%d）' % (label, hi_word, v))
+            elif v <= TRAIT_LOW:
+                bits.append('%s%s（%d）' % (label, lo_word, v))
+            else:
+                bits.append('%s居中（%d）' % (label, v))
+        text = '【性情】' + '｜'.join(bits)
+        if len(text) > budget:
+            text = text[:budget]
+            _log_aff.warning('traits_prompt 超预算 %d 字已截断', budget)
+        return text
+
+    # ---------- 心境（2026-11-27，P0 数据层）----------
+    def note_mood(self, role: str, kind: str, weight=None) -> bool:
+        """记一条心境事件。未知 kind 一律拒绝并留痕（不静默当 0）。"""
+        k = str(kind or '').strip()
+        if weight is None:
+            if k not in MOOD_EVENTS:
+                _log_aff.warning('未知的心境事件 %r（合法值 %s），已丢弃', kind,
+                                 tuple(MOOD_EVENTS))
+                return False
+            w = MOOD_EVENTS[k]
+        else:
+            try:
+                w = float(weight)
+            except (TypeError, ValueError):
+                _log_aff.warning('心境权重 %r 不是数字，已丢弃', weight)
+                return False
+        with self._lock:
+            st = self._state(role)
+            buf = st.get('mood_events')
+            if not isinstance(buf, list):
+                buf = []
+            buf.append([time.time(), w, k])
+            st['mood_events'] = buf[-MOOD_KEEP:]
+            self._save()
+        return True
+
+    def _mood_locked(self, st: dict, now=None) -> float:
+        """心境计算的**不拿锁**版本。调用方必须已持有 self._lock。
+
+        ⚠ 为什么要有这个版本：threading.Lock 不可重入，公开的 mood() 一拿锁，
+          任何「已持锁」的地方再喊它就会死锁（2026-11-27 实测卡死）。
+        """
+        ref = time.time() if now is None else float(now)
+        buf = st.get('mood_events') or []
+        total = 0.0
+        for item in buf:
+            try:
+                ts, w = float(item[0]), float(item[1])
+            except (TypeError, ValueError, IndexError) as exc:
+                # 落痕：坏条目跳过，但要说一声（静默护栏口径）
+                _log_aff.debug('心境事件条目格式不对，已跳过：%r（%s）', item, exc)
+                continue
+            age_h = (ref - ts) / 3600.0
+            if age_h < 0:
+                continue          # 未来时间戳（时钟被改）不计入
+            total += w * (0.5 ** (age_h / MOOD_HALF_LIFE_HOURS))
+        return round(max(MOOD_MIN, min(MOOD_MAX, total)), 2)
+
+    def _mood_label_locked(self, st: dict, now=None) -> str:
+        """心境五档说法的**不拿锁**版本。"""
+        v = int(round(self._mood_locked(st, now)))
+        return MOOD_LABELS[max(-2, min(2, v))]
+
+    def mood(self, role: str, now=None) -> float:
+        """当前心境（-2 ~ +2），按 4 小时半衰递减。
+
+        ⚠ 不建定时器：和饱食度一样「读取时按时间算」，否则又多一条要维护的后台线程。
+        """
+        with self._lock:
+            return self._mood_locked(self._state(role), now)
+
+    def mood_label(self, role: str) -> str:
+        """心境五档说法（四舍五入取整后查表）"""
+        with self._lock:
+            return self._mood_label_locked(self._state(role))
+
+    def mood_reason(self, role: str) -> str:
+        """最近 24 小时内影响最大那条事件的说法（没有就返回空串）"""
+        ref = time.time()
+        with self._lock:
+            st = self._state(role)
+            buf = st.get('mood_events') or []
+        best = None
+        for item in buf:
+            try:
+                ts, w, kind = float(item[0]), float(item[1]), str(item[2])
+            except (TypeError, ValueError, IndexError) as exc:
+                # 落痕：同上，坏条目跳过但留痕
+                _log_aff.debug('心境事件条目缺字段，已跳过：%r（%s）', item, exc)
+                continue
+            if ref - ts > 24 * 3600 or ref - ts < 0:
+                continue
+            decayed = abs(w) * (0.5 ** ((ref - ts) / 3600.0 / MOOD_HALF_LIFE_HOURS))
+            if best is None or decayed > best[0]:
+                best = (decayed, kind)
+        if not best:
+            return ''
+        return MOOD_REASONS.get(best[1], '')
+
+    def mood_prompt(self, role: str, budget: int = 60) -> str:
+        """心境 → prompt 文本（≤ budget 字，硬截断并留痕）。
+
+        ⚠ 2026-11-27：尚未接进 prompt（P1 待实验）。只改语气，不改信息量。
+        """
+        label = self.mood_label(role)
+        reason = self.mood_reason(role)
+        if label == '平常' and not reason:
+            return ''
+        text = '【此刻】心情%s' % label + ('（%s）' % reason if reason else '')
+        if len(text) > budget:
+            text = text[:budget]
+            _log_aff.warning('mood_prompt 超预算 %d 字已截断', budget)
+        return text
 
     # ---------- 陪伴时长（每满 10 分钟触发一次） ----------
     def add_companion_min(self, role: str, minutes: int = 10) -> dict:

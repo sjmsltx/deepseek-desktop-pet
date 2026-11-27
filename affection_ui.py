@@ -8,11 +8,18 @@ LiveGalGame 式可视化（变化动效 +N↑ 在 Phase 2 与余额气泡一起�
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
                                QProgressBar, QPushButton, QScrollArea, QWidget, QFrame,
                                QGraphicsOpacityEffect, QListWidget, QListWidgetItem,
-                               QLineEdit)   # v6.63：回忆相册搜索框
+                               QLineEdit, QComboBox, QTextBrowser)   # v6.63 搜索框 / 2026-11-27 日记
 from PySide6.QtCore import (Qt, QPropertyAnimation, QPoint, QEasingCurve,
                             QSequentialAnimationGroup, QParallelAnimationGroup)
 
-from affection_engine import AFFECTION_MAX, AFFECTION_INIT, xp_for_level, stage_from_affection
+import logging
+
+import pet_diary
+from affection_engine import (AFFECTION_MAX, AFFECTION_INIT, xp_for_level,
+                               stage_from_affection, TRAITS, TRAIT_HIGH,
+                               TRAIT_LOW)   # 2026-11-27 P0 性情/心境
+
+_log = logging.getLogger('pet.affection_ui')
 
 
 from pet_theme import color as T      # v6.58 主题化
@@ -42,6 +49,18 @@ def relation_qss():
               % (T('ui_btn_bg'), T('ui_text'))
             + "QPushButton:hover { background:%s; }" % T('ui_btn_hover')
             + "QFrame#card { background:%s; border-radius:10px; }" % T('ui_board_bg'))
+
+
+def diary_qss():
+    """日记窗口样式（复用主题 token，不新造颜色）"""
+    return ("QDialog { background:%s; }" % T('ui_bg')
+            + "QLabel { color:%s; font-size:13px; }" % T('ui_text')
+            + "QComboBox, QTextBrowser { background:%s; color:%s; border:1px solid %s;"
+              " border-radius:8px; font-size:13px; }"
+              % (T('ui_input_bg'), T('ui_text'), T('ui_border'))
+            + "QPushButton { background:%s; color:%s; border:none; border-radius:6px;"
+              " padding:6px 14px; }" % (T('ui_btn_bg'), T('ui_text'))
+            + "QPushButton:hover { background:%s; }" % T('ui_btn_hover'))
 
 
 def _apply_relation_theme(dlg):
@@ -166,6 +185,134 @@ class MemoriesDialog(QDialog):
             item = QListWidgetItem(text)
             item.setToolTip(text)
             self.list.addItem(item)
+
+
+class DiaryDialog(QDialog):
+    """📔 日记：按天浏览 + 写今天的（2026-11-27 P2）
+
+    ⚠ 日记**不经模型**生成（全部由当天真实素材拼成），所以这里不出现任何
+      「正在生成…」之类的异步等待 —— 没有网络调用。
+    """
+
+    def __init__(self, engine, base_dir: str, memories, role: str, role_name: str,
+                 parent=None, extra_materials=None):
+        super().__init__(parent)
+        self.base_dir = base_dir
+        self.memories = memories
+        self.role = role
+        self.role_name = role_name
+        #: 可选：调用方传 {'todos_done': [...], 'todos_overdue': [...], 'failures': [...]}
+        self.extra = dict(extra_materials or {})
+        self.setWindowTitle(f'📔 日记 · {role_name}')
+        self.resize(520, 520)
+        self.setStyleSheet(diary_qss())
+        self.apply_theme = lambda: self.setStyleSheet(diary_qss())
+        _OPEN_DIALOGS.append(self)
+
+        lay = QVBoxLayout(self)
+        row = QHBoxLayout()
+        self.cb_day = QComboBox()
+        self.cb_day.setMinimumWidth(150)
+        self.cb_day.currentTextChanged.connect(lambda *_: self._show_day())
+        row.addWidget(self.cb_day, 1)
+        self.btn_today = QPushButton('写今天的日记')
+        self.btn_today.clicked.connect(lambda: self._write_today())
+        row.addWidget(self.btn_today)
+        lay.addLayout(row)
+
+        self.lb_hint = QLabel('')
+        self.lb_hint.setStyleSheet('color:%s; font-size:12px;' % T('ui_text_dim'))
+        lay.addWidget(self.lb_hint)
+
+        self.view = QTextBrowser()
+        lay.addWidget(self.view, 1)
+
+        self._reload_days()
+        self._update_hint()
+
+    # ---------- 内部 ----------
+    def _days(self):
+        try:
+            return pet_diary.list_days(self.base_dir)
+        except Exception as exc:
+            _log.ui.warning('列日记失败：%s', exc)
+            return []
+
+    def _reload_days(self, keep=None):
+        days = self._days()
+        cur = keep or (self.cb_day.currentText() if self.cb_day.count() else '')
+        self.cb_day.blockSignals(True)
+        self.cb_day.clear()
+        self.cb_day.addItems(days or [])
+        self.cb_day.blockSignals(False)
+        if days:
+            self.cb_day.setCurrentText(cur if cur in days else days[0])
+        self._show_day()
+
+    def _show_day(self):
+        day = self.cb_day.currentText().strip()
+        if not day:
+            self.view.setPlainText('还没有日记。点右上角「写今天的日记」试试。')
+            return
+        text = pet_diary.read_day(self.base_dir, day)
+        if not text:
+            self.view.setPlainText('（这一天没有日记）')
+            return
+        # 日记文件是 Markdown（# 标题 / --- 分隔 / `素材` 脚注）。
+        # 2026-11-28 实测：用 setPlainText 会把 # 、--- 和反引号原样显示出来，
+        # 看起来像格式没生效。改用 setMarkdown；老版本 Qt 没有这个方法时退回纯文本。
+        _md = getattr(self.view, 'setMarkdown', None)
+        if callable(_md):
+            _md(text)
+        else:
+            self.view.setPlainText(text)
+
+    def _update_hint(self):
+        """按钮文字随「今天有没有素材」变 —— 别让人点了才发现是空的。"""
+        day = pet_diary.today_str()
+        if pet_diary.exists(self.base_dir, day):
+            self.btn_today.setText('今天已写过（会保留原稿）')
+            self.lb_hint.setText('日记一天一份、只写一次：重写不会覆盖已有内容。')
+            return
+        try:
+            mat = pet_diary.materials_from(
+                self.memories, day, role=self.role,
+                todos_done=self.extra.get('todos_done'),
+                todos_overdue=self.extra.get('todos_overdue'),
+                failures=self.extra.get('failures'))
+            empty = pet_diary.is_empty(mat)
+        except Exception as exc:
+            _log.ui.warning('日记素材统计失败：%s', exc)
+            empty = True
+        if empty:
+            self.btn_today.setText('写今天的日记（今天暂无素材）')
+            self.lb_hint.setText('今天还没有可写的真实事件，写了会是「今天没什么特别的」。')
+        else:
+            self.btn_today.setText('写今天的日记')
+            self.lb_hint.setText('日记只写当天真实发生的事，不会编造。')
+
+    def _write_today(self):
+        try:
+            r = pet_diary.generate(
+                self.base_dir, self.memories, self.role, role_name=self.role_name,
+                todos_done=self.extra.get('todos_done'),
+                todos_overdue=self.extra.get('todos_overdue'),
+                failures=self.extra.get('failures'))
+        except Exception as exc:
+            _log.ui.warning('写日记失败：%s', exc)
+            self.lb_hint.setText('写日记失败：%s' % str(exc)[:80])
+            return
+        if not r.get('ok'):
+            self.lb_hint.setText('写日记失败：%s' % str(r.get('error') or '未知原因')[:80])
+            return
+        self._reload_days(keep=r.get('day'))
+        self._update_hint()
+        if r.get('skipped'):
+            self.lb_hint.setText('今天已经写过，原稿保留。')
+
+    def refresh(self):
+        self._reload_days()
+        self._update_hint()
 
 
 class CostBubble(QLabel):
@@ -338,6 +485,21 @@ class RelationDialog(QDialog):
         c3.addWidget(self.lb_stats)
         lay.addWidget(card3)
 
+        # 性情 + 心境（2026-11-27 P0）。⛔ 这两条目前**只展示、不进 prompt**：
+        #   进 prompt 要先过「同档离散度 vs 档间差」那套实验（见设计方案 §四）。
+        #   UI 上必须写明这一点，否则用户以为已经影响了对话。
+        card4 = QFrame()
+        card4.setObjectName('card')
+        c4 = QVBoxLayout(card4)
+        c4.setContentsMargins(12, 10, 12, 10)
+        self.lb_traits = QLabel('性情：—')
+        self.lb_traits.setWordWrap(True)
+        self.lb_mood = QLabel('心境：—')
+        self.lb_mood.setStyleSheet('color:%s; font-size:12px;' % T('ui_text_dim'))
+        c4.addWidget(self.lb_traits)
+        c4.addWidget(self.lb_mood)
+        lay.addWidget(card4)
+
         # v6.58 主题化：登记本窗口，切主题时重刷
         self.apply_theme = lambda: _apply_relation_theme(self)
         _OPEN_DIALOGS.append(self)
@@ -377,3 +539,24 @@ class RelationDialog(QDialog):
         self.lb_stats.setText(
             f'任务完成 {st.get("tasks", 0)} · 小游戏 {st.get("games", 0)} 局'
             f' · 陪伴 {st.get("companion_min", 0) // 60} 小时')
+
+        # 性情 + 心境（2026-11-27 P0）。缺字段时显示「—」而不是崩（老存档/旧快照）
+        try:
+            tr = snap.get('traits') or {}
+            bits = []
+            for axis, label, hi_word, lo_word in TRAITS:
+                v = int(tr.get(axis, 50))
+                if v >= TRAIT_HIGH:
+                    bits.append(f'{label}{hi_word}（{v}）')
+                elif v <= TRAIT_LOW:
+                    bits.append(f'{label}{lo_word}（{v}）')
+                else:
+                    bits.append(f'{label}居中（{v}）')
+            self.lb_traits.setText('性情：' + ('｜'.join(bits) if bits else '—'))
+            self.lb_mood.setText(
+                f'心境：{snap.get("mood_label", "—")}'
+                f'（{snap.get("mood", 0):+.1f}）· 仅影响语气，尚在观察期')
+        except Exception as exc:      # 展示层失败不该让整个面板打不开
+            _log.ui.warning('关系面板性情段渲染失败：%s', exc)
+            self.lb_traits.setText('性情：—')
+            self.lb_mood.setText('心境：—')

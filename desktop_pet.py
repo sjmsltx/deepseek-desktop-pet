@@ -96,6 +96,7 @@ from plugin_manager import PluginManager  # v6.21 插件系统（tool/menu/rules
 from affection_engine import AffectionEngine  # v6.30 好感度引擎
 from memory_events import MemoryEvents  # v6.30 回忆日志
 from affection_ui import RelationDialog, CostBubble, MemoriesDialog  # v6.30 关系面板/费用气泡/回忆相册
+from affection_ui import DiaryDialog   # 2026-11-27 P2 日记
 from pet_minigames import GameWindow  # v6.30 小游戏（v6.58 主题接入见 _publish_theme）
 from pet_theme import DEFAULT_THEME, TOKEN_GROUPS  # v6.57 主题 token 唯一源（A1：原内联在本文件）
 import pet_theme                                  # v6.58 A2-2：生效主题通道（set_active/subscribe）
@@ -12997,6 +12998,18 @@ class PetWidget(QWidget):
                              searcher=self._search_memories)   # v6.63：相册里可搜共同经历
         dlg.exec()
 
+    def _open_diary(self):
+        """📔 日记（2026-11-27 P2）
+
+        日记只由当天真实素材拼成、**不调模型** —— 所以这里没有异步、没有「正在生成」。
+        `extra_materials` 目前留空：待办/失败这两类素材还没接，
+        宁可少写两条，也不去猜「今天大概完成了什么」。
+        """
+        role = self.current
+        dlg = DiaryDialog(self.affection, BASE_DIR, self.memories, role,
+                          CHARACTERS[role]['name'], self)
+        dlg.exec()
+
     def _search_memories(self, query, top_k=8):
         """v6.63：本地检索「记住的事 + 共同经历」（不调 LLM、不花 API）"""
         from memory_search import search_memories
@@ -13131,6 +13144,7 @@ class PetWidget(QWidget):
         stmenu.addAction('❤️ 与 %s 的关系' % CHARACTERS[self.current]['name']).triggered.connect(
             self._open_relation)
         stmenu.addAction('📖 回忆相册').triggered.connect(self._open_memories)
+        stmenu.addAction('📔 日记').triggered.connect(self._open_diary)   # 2026-11-27 P2
         # L4-2：最近错误入口（设置「系统」页也有同款入口 ✓）
         stmenu.addAction('🧯 最近错误').triggered.connect(self.show_recent_errors)
         stmenu.addSeparator()
