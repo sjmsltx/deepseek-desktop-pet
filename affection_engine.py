@@ -88,6 +88,17 @@ def level_from_xp(xp: int) -> int:
         lv += 1
     return lv
 
+# ---------- 关系阶段的「近况」口径（2026-11-28，Owner「按你建议」授权）----------
+# 问题：阶段只看累计好感 ⇒ 200 封顶后永远「灵魂伴侣」⇒ 注入是常量，成长看不见。
+# 改法：阶段看「近 30 天活跃」，累计好感降级成「资历」（仍在面板上显示）。
+#   engagement = min(1, 近 30 天活跃天数 / RECENT_FULL_DAYS)
+#   effective  = min(affection, 地板 + (上限 - 地板) × engagement)
+# 三个性质：只降不升 / 不破地板 / 新用户不受影响（详见 build 说明与本文件测试）。
+RECENT_WINDOW_DAYS = 30      # 「近况」看多少天
+RECENT_FULL_DAYS = 21        # 这么多天活跃即算满（30 天里 21 天 ≈ 七成日子有互动）
+LEGACY_GRACE_DAYS = 30       # 老存档宽限期：没记录过活跃，先按旧口径跑 30 天
+RECENT_EVENT_CAP = 3000      # 活动记录最多留多少条（防无限长）
+
 #: 好感度地板所在的阶段（2026-10-31 Owner 拍：最低掉到「熟悉」）。
 #: ⛔ 这个常量必须被 stage_floor_value() **真的读**，不能靠「碰巧 80 恰好是熟悉的下限」。
 #:   （PC-桌宠-20261031-298 §4.6 点名要求；有测试改它的值来验地板跟着变。）
@@ -289,6 +300,15 @@ class AffectionEngine:
         if st.setdefault('daily', {}).get('date') != _today():
             st['daily'] = {'date': _today()}
         st.setdefault('stats', {'tasks': 0, 'games': 0, 'companion_min': 0})
+        # 2026-11-28：活跃记录。首次见到「没有这个字段」的存档 → 打宽限戳。
+        #   ⛔ 不能直接当「近 30 天零活跃」：那不是事实，是没记录过。
+        _act = st.get('activity')
+        if not isinstance(_act, list):
+            # ⛔ 这里**不能**打 activity_since 戳：`_state` 在很多只读路径上被调用，
+            #   戳不落盘（我们不希望读操作写盘），于是下次启动又"重新宽限"
+            #   ⇒ 纯看面板、从不互动的用户永远不会降级。改用存档里已有的 `updated`
+            #   （最后一次真正写盘的时刻）判宽限，见 _engagement_locked。
+            st['activity'] = []
         # 2026-11-27：老存档没有这四类字段，一律补默认（⛔ 不许 KeyError）
         tr = st.setdefault('traits', {})
         if not isinstance(tr, dict):
@@ -307,6 +327,90 @@ class AffectionEngine:
         return st
 
     # ---------- 查询 ----------
+    # ---------- 关系阶段的「近况」（2026-11-28） ----------
+    def _note_activity_locked(self, st: dict, points: int = 1, now=None) -> None:
+        """记一条活跃（调用方需持锁）。只留窗口内、最多 RECENT_EVENT_CAP 条。"""
+        now = time.time() if now is None else float(now)
+        buf = st.get('activity')
+        if not isinstance(buf, list):
+            buf = []
+        buf.append([now, int(points)])
+        cutoff = now - RECENT_WINDOW_DAYS * 86400
+        buf = [x for x in buf if isinstance(x, list) and len(x) >= 2
+               and isinstance(x[0], (int, float)) and x[0] >= cutoff]
+        st['activity'] = buf[-RECENT_EVENT_CAP:]
+        st.setdefault('activity_since', now)
+
+    def _recent_active_days_locked(self, st: dict, now=None) -> int:
+        """近 RECENT_WINDOW_DAYS 天里有互动的天数（本地日期去重）。调用方需持锁。"""
+        now = time.time() if now is None else float(now)
+        cutoff = now - RECENT_WINDOW_DAYS * 86400
+        days = set()
+        for item in (st.get('activity') or []):
+            try:
+                ts = float(item[0])
+            except (TypeError, ValueError, IndexError) as exc:
+                _log_aff.debug('活跃记录时间戳异常，已跳过：%r（%s）', item, exc)
+                continue
+            if ts < cutoff or ts > now + 60:
+                continue          # 窗口外 / 未来时间戳（时钟被改）
+            days.add(time.strftime('%Y-%m-%d', time.localtime(ts)))
+        return len(days)
+
+    def _recency_grace_locked(self, st: dict, now=None) -> bool:
+        """是否处在「老存档宽限期」（从没记录过活跃，且最后一次写盘在 30 天内）。"""
+        now = time.time() if now is None else float(now)
+        if (st.get('activity') or []):
+            return False
+        for key in ('activity_since', 'updated'):
+            try:
+                since = float(st.get(key) or 0.0)
+            except (TypeError, ValueError):
+                since = 0.0
+            if since > 0:
+                return (now - since) < LEGACY_GRACE_DAYS * 86400
+        return False          # 连 updated 都没有：不宽限（按真实的「零活跃」算）
+
+    def _engagement_locked(self, st: dict, now=None) -> float:
+        """近况活跃度 0~1。老存档宽限期内返回 1.0（沿用旧口径）。调用方需持锁。"""
+        now = time.time() if now is None else float(now)
+        days = self._recent_active_days_locked(st, now)
+        # 宽限期：**从没记录过活跃**的老存档，不拿空白历史惩罚用户。
+        #   判据用 `updated`（老存档里最后一次真正写盘的时刻）——
+        #   它是真实数据，而「今天才第一次见到这个存档」不是。
+        if not (st.get('activity') or []):
+            since = 0.0
+            for key in ('activity_since', 'updated'):
+                try:
+                    since = float(st.get(key) or 0.0)
+                except (TypeError, ValueError):
+                    since = 0.0
+                if since > 0:
+                    break
+            if since > 0 and (now - since) < LEGACY_GRACE_DAYS * 86400:
+                return 1.0
+        return min(1.0, days / float(RECENT_FULL_DAYS))
+
+    def _effective_affection_locked(self, st: dict, now=None) -> float:
+        """参与阶段计算的好感（累计值被「近况」往下拉，但**不会**被拉高）。"""
+        try:
+            aff = float(st.get('affection', AFFECTION_INIT))
+        except (TypeError, ValueError):
+            aff = float(AFFECTION_INIT)
+        eng = self._engagement_locked(st, now)
+        floor = float(stage_floor_value())
+        pull = floor + (AFFECTION_MAX - floor) * eng
+        return min(aff, pull)
+
+    def stage_now(self, role: str, now=None) -> str:
+        """当前关系阶段（按近况口径）。"""
+        with self._lock:
+            return self._stage_locked(self._state(role), now)[0]
+
+    def _stage_locked(self, st: dict, now=None):
+        """(阶段名, 关系定位, 注入文本) —— 按近况口径。调用方需持锁。"""
+        return stage_from_affection(int(round(self._effective_affection_locked(st, now))))
+
     def snapshot(self, role: str) -> dict:
         """返回角色当前状态副本（供 UI 展示）"""
         with self._lock:
@@ -317,8 +421,15 @@ class AffectionEngine:
                 'level': st['level'],
                 'titles': list(st.get('titles', [])),
                 'stats': dict(st.get('stats', {})),
-                'stage': stage_from_affection(st['affection'])[0],
-                'stage_role': stage_from_affection(st['affection'])[1],
+                # 2026-11-28：stage 改按「近况」（近 30 天活跃）算；
+                #   stage_by_affection 保留旧口径，方便 UI 说明「资历 vs 近况」。
+                'stage': self._stage_locked(st)[0],
+                'stage_role': self._stage_locked(st)[1],
+                'stage_by_affection': stage_from_affection(st['affection'])[0],
+                'effective_affection': round(self._effective_affection_locked(st), 1),
+                'recent_active_days': self._recent_active_days_locked(st),
+                'engagement': round(self._engagement_locked(st), 3),
+                'recency_grace': self._recency_grace_locked(st),
                 'next_level_xp': xp_for_level(st['level'] + 1) - st['xp'],
                 'mode': self.mode,      # 让 UI 能显示主人现在在哪一档
                 # 2026-11-27 P0：性情与心境（UI 展示用；未进 prompt）
@@ -339,7 +450,7 @@ class AffectionEngine:
         """
         with self._lock:
             st = self._state(role)
-            return stage_from_affection(st['affection'])[2]
+            return self._stage_locked(st)[2]      # 2026-11-28：按近况
 
     def matrix_prompt(self, role: str, personality: str = '') -> str:
         """阶段 × 性格 矩阵注入文本（2026-10-31 新增）。
@@ -349,7 +460,9 @@ class AffectionEngine:
         """
         with self._lock:
             st = self._state(role)
-            aff = st.get('affection', AFFECTION_INIT)
+            # 2026-11-28：矩阵也按「近况」算，否则封顶用户永远拿到「灵魂伴侣」那段，
+            #   与面板上显示的新阶段不一致（两处口径必须同源）。
+            aff = int(round(self._effective_affection_locked(st)))
         return build_relationship_matrix(aff, personality)
 
     # ---------- 事件触发 ----------
@@ -378,7 +491,7 @@ class AffectionEngine:
                     return {'blocked': True}
 
             old_level = st['level']
-            old_stage = stage_from_affection(st['affection'])[0]
+            old_stage = self._stage_locked(st, now)[0]
 
             # 数值更新（纯积累，只增不减）
             st['affection'] = min(AFFECTION_MAX, st['affection'] + aff_d)
@@ -394,7 +507,8 @@ class AffectionEngine:
                 st['daily'][daily_key] = st['daily'].get(daily_key, 0) + 1
             st['updated'] = now
 
-            new_stage = stage_from_affection(st['affection'])[0]
+            self._note_activity_locked(st, aff_d, now)     # 2026-11-28：记近况活跃
+            new_stage = self._stage_locked(st, now)[0]
             unlocked = check_titles(st)
             self._save()
 
@@ -485,7 +599,7 @@ class AffectionEngine:
             if applied < want:
                 capped = 'daily_limit' if applied == remain else 'floor'
 
-            old_stage = stage_from_affection(before)[0]
+            old_stage = self._stage_locked(st)[0]
 
             # ---- 落数值 ----
             after = before - applied
@@ -507,7 +621,8 @@ class AffectionEngine:
                 log = log[-PENALTY_LOG_KEEP:]
             st['penalty_log'] = log
 
-            new_stage = stage_from_affection(after)[0]
+            self._note_activity_locked(st)                  # 2026-11-28：扣分也算有互动
+            new_stage = self._stage_locked(st)[0]
             self._save()
 
             _log_aff.info('好感度 -%d（%s）：%d → %d%s', applied, reason, before, after,

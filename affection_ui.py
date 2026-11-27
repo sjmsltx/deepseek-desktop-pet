@@ -470,6 +470,10 @@ class RelationDialog(QDialog):
         self.pb_xp.setFormat('')
         c2.addWidget(self.lb_level)
         c2.addWidget(self.pb_xp)
+        # 2026-11-28：近况一行（阶段按它算，不能只藏在 tooltip 里）
+        self.lb_recency = QLabel('')
+        self.lb_recency.setStyleSheet('color:%s; font-size:12px;' % T('ui_text_dim'))
+        c2.addWidget(self.lb_recency)
         lay.addWidget(card2)
 
         # 称号 + 统计
@@ -514,7 +518,35 @@ class RelationDialog(QDialog):
         snap = self.engine.snapshot(self.role)
         stage_name = snap['stage']
         self.lb_stage.setText(stage_name)
-        self.lb_stage.setToolTip(f"关系定位：{snap['stage_role']}")
+        # 2026-11-28：徽章改按「近况」算，必须说清楚，否则「200/200 配熟悉」会被当成坏掉
+        _old_stage = snap.get('stage_by_affection') or stage_name
+        _days = snap.get('recent_active_days')
+        _eng = snap.get('engagement')
+        _grace = bool(snap.get('recency_grace'))
+        _st = snap.get('stats') or {}
+        _has_hist = (int(_st.get('tasks', 0)) + int(_st.get('games', 0))
+                     + int(_st.get('companion_min', 0))) > 0 or int(snap['affection']) > AFFECTION_INIT
+        # tooltip 与下面那行必须同一个口径，不能一个说「0 天互动」一个说「沿用累计」
+        _tip = "关系定位：%s" % snap['stage_role']
+        if _grace:
+            _tip += "\n阶段按「近 30 天活跃」算，但近况算法刚启用：30 天内先沿用累计好感"
+        else:
+            _tip += "\n阶段按「近 30 天活跃」算（近 30 天有 %s 天互动）" % _days
+        if _old_stage != stage_name:
+            _tip += "\n累计好感 %d 分对应「%s」—— 那是资历，不是现在的近况" % (
+                snap['affection'], _old_stage)
+        self.lb_stage.setToolTip(_tip)
+        # 盘面上也要给一行，不只藏在 tooltip 里
+        if _grace and not _has_hist:
+            # 全新角色：说「宽限期」没意义，它只是还没有任何经历
+            self.lb_recency.setText('近况：还没有互动记录')
+        elif _grace:
+            self.lb_recency.setText('近况：刚启用近况算法，30 天内先沿用累计好感')
+        elif _days is not None:
+            self.lb_recency.setText(
+                '近况：近 30 天有 %d 天互动（活跃度 %.0f%%）' % (_days, (_eng or 0) * 100))
+        else:
+            self.lb_recency.setText('')
 
         aff = snap['affection']
         self.pb_aff.setValue(aff)
@@ -539,6 +571,14 @@ class RelationDialog(QDialog):
         self.lb_stats.setText(
             f'任务完成 {st.get("tasks", 0)} · 小游戏 {st.get("games", 0)} 局'
             f' · 陪伴 {st.get("companion_min", 0) // 60} 小时')
+        # 2026-11-28：Pro 角色从没用过时好感=初始值、统计全 0。
+        #   ⛔ 不解释的话，用户切过去会以为「数据丢了」。
+        _tot = (int(st.get('tasks', 0)) + int(st.get('games', 0))
+                + int(st.get('companion_min', 0)))
+        if _tot == 0 and int(snap['affection']) == AFFECTION_INIT:
+            self.lb_stats.setText(
+                '刚开始：还没有共同经历（每个角色的好感度独立计算，'
+                '这个角色第一次被使用）')
 
         # 性情 + 心境（2026-11-27 P0）。缺字段时显示「—」而不是崩（老存档/旧快照）
         try:
